@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useProject } from '../../context/ProjectContext'
-import { useFiles, addFileLink, deleteFile } from '../../hooks/useSupabase'
+import { useFiles, useFilesMulti, addFileLink, deleteFile } from '../../hooks/useSupabase'
 import { useAuth } from '../../context/AuthContext'
 import { Card, Button, Modal, Input, Select, Spinner, Empty, showToast } from '../ui'
 
@@ -60,8 +60,10 @@ function AddLinkModal({ open, onClose, projectId, onAdded }) {
 }
 
 export default function Files() {
-  const { currentProject } = useProject()
-  const { files, loading, refetch } = useFiles(currentProject?.id)
+  const { currentProject, isParentView, allProjectIds, subProjectMap } = useProject()
+  const single = useFiles(isParentView ? null : currentProject?.id)
+  const multi  = useFilesMulti(isParentView ? allProjectIds : [], subProjectMap)
+  const { files, loading, refetch } = isParentView ? multi : single
   const [showAdd, setShowAdd] = useState(false)
   const [filter, setFilter]   = useState('latest')
 
@@ -85,9 +87,9 @@ export default function Files() {
             <button onClick={()=>setFilter('latest')} className={`px-3 py-1.5 transition-colors ${filter==='latest'?'bg-gold-500 text-black font-semibold':'bg-zinc-900 text-zinc-500 hover:text-white'}`}>Latest only</button>
             <button onClick={()=>setFilter('all')}    className={`px-3 py-1.5 transition-colors ${filter==='all'?'bg-gold-500 text-black font-semibold':'bg-zinc-900 text-zinc-500 hover:text-white'}`}>All versions</button>
           </div>
-          <Button variant="primary" onClick={()=>setShowAdd(true)}>
+          {!isParentView && <Button variant="primary" onClick={()=>setShowAdd(true)}>
             <i className="ti ti-link"/> Add link
-          </Button>
+          </Button>}
         </div>
       </div>
 
@@ -106,6 +108,7 @@ export default function Files() {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-medium text-white">{f.name}.{f.file_type}</span>
+                      {f._subProjectName && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700">{f._subProjectName}</span>}
                       <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${f.is_latest?'bg-gold-500/10 text-gold-400 border-gold-500/30':'bg-zinc-800 text-zinc-500 border-zinc-700'}`}>{f.version}</span>
                       {!f.is_latest && <span className="text-[10px] text-zinc-600">(archived)</span>}
                     </div>

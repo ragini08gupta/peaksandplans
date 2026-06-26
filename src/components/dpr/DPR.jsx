@@ -1,15 +1,17 @@
 import { useState, useEffect } from 'react'
 import { useProject } from '../../context/ProjectContext'
-import { useDPRs, createDPR, addDPRPhotoLink, deleteDPR } from '../../hooks/useSupabase'
+import { useDPRs, useDPRsMulti, createDPR, addDPRPhotoLink, deleteDPR } from '../../hooks/useSupabase'
 import { useAuth } from '../../context/AuthContext'
 import { Card, Button, Modal, Input, Textarea, Avatar, Spinner, Empty, showToast } from '../ui'
 
 const OFFLINE_KEY = 'pp_dpr_drafts'
 
 export default function DPR() {
-  const { currentProject }            = useProject()
+  const { currentProject, isParentView, allProjectIds, subProjectMap } = useProject()
   const { user }                      = useAuth()
-  const { dprs, loading, refetch }    = useDPRs(currentProject?.id)
+  const single = useDPRs(isParentView ? null : currentProject?.id)
+  const multi  = useDPRsMulti(isParentView ? allProjectIds : [], subProjectMap)
+  const { dprs, loading, refetch } = isParentView ? multi : single
   const [showModal, setShowModal]     = useState(false)
   const [offline, setOffline]         = useState([])
   const [form, setForm]               = useState({ site_location:'', report_date:new Date().toISOString().split('T')[0], weather:'', notes:'' })
@@ -80,7 +82,7 @@ export default function DPR() {
     <div className="p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="font-display text-base font-medium text-white">Daily progress reports</h2>
-        <Button variant="primary" onClick={()=>setShowModal(true)}><i className="ti ti-plus"/> New report</Button>
+        {!isParentView && <Button variant="primary" onClick={()=>setShowModal(true)}><i className="ti ti-plus"/> New report</Button>}
       </div>
 
       <div className="flex gap-2 mb-5">
@@ -109,7 +111,10 @@ export default function DPR() {
               <Card key={dpr.id} className="p-4">
                 <div className="flex items-start justify-between mb-3">
                   <div>
-                    <p className="text-sm font-semibold text-white">{dpr.site_location}</p>
+                    <div className="flex items-center gap-2 flex-wrap mb-0.5">
+                      <p className="text-sm font-semibold text-white">{dpr.site_location}</p>
+                      {dpr._subProjectName && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700">{dpr._subProjectName}</span>}
+                    </div>
                     <div className="flex items-center gap-3 mt-1 text-xs text-zinc-500">
                       {dpr.supervisor && <span className="flex items-center gap-1"><Avatar initials={dpr.supervisor.initials} color={dpr.supervisor.avatar_color} size={16}/>{dpr.supervisor.full_name}</span>}
                       <span><i className="ti ti-calendar text-xs mr-0.5"/>{dpr.report_date}</span>

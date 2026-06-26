@@ -6,7 +6,8 @@
 
 @layer base {
   * { box-sizing: border-box; }
-  body { background: #0a0a0a; color: #f0f0f0; font-family: 'DM Sans', sans-serif; }
+  body { background: #0a0a0a; color: #f0f0f0; font-family: 'DM Sans', sans-serif; font-size: 15px; }
+  input, select, textarea { font-size: 14px !important; }
   ::-webkit-scrollbar { width: 4px; height: 4px; }
   ::-webkit-scrollbar-thumb { background: #333; border-radius: 4px; }
   ::-webkit-scrollbar-track { background: transparent; }

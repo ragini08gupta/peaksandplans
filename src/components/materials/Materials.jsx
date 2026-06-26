@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useProject } from '../../context/ProjectContext'
-import { useMaterials, createMaterial, updateMaterial, deleteMaterial } from '../../hooks/useSupabase'
+import { useMaterials, useMaterialsMulti, createMaterial, updateMaterial, deleteMaterial } from '../../hooks/useSupabase'
 import { useAuth } from '../../context/AuthContext'
 import { Card, Button, Modal, Input, Select, Spinner, Empty, MatStatusBadge, showToast } from '../ui'
 
@@ -51,8 +51,10 @@ function MaterialModal({ open, onClose, onSaved, projectId, existing }) {
 }
 
 export default function Materials() {
-  const { currentProject } = useProject()
-  const { materials, loading, refetch } = useMaterials(currentProject?.id)
+  const { currentProject, isParentView, allProjectIds, subProjectMap } = useProject()
+  const single = useMaterials(isParentView ? null : currentProject?.id)
+  const multi  = useMaterialsMulti(isParentView ? allProjectIds : [], subProjectMap)
+  const { materials, loading, refetch } = isParentView ? multi : single
   const [showModal, setShowModal] = useState(false)
   const [editing, setEditing]     = useState(null)
 
@@ -91,9 +93,9 @@ export default function Materials() {
 
       <div className="flex items-center justify-between mb-4">
         <h2 className="font-display text-base font-medium text-white">Bill of quantities & material tracker</h2>
-        <Button variant="primary" onClick={()=>{setEditing(null);setShowModal(true)}}>
+        {!isParentView && <Button variant="primary" onClick={()=>{setEditing(null);setShowModal(true)}}>
           <i className="ti ti-plus"/> Add item
-        </Button>
+        </Button>}
       </div>
 
       {materials.length===0
@@ -103,7 +105,7 @@ export default function Materials() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-zinc-800">
-                  {['Item','Qty','Vendor','Estimate','Status','Dispatch',''].map(h=>(
+                  {(isParentView ? ['Sub-project','Item','Qty','Vendor','Estimate','Status','Dispatch',''] : ['Item','Qty','Vendor','Estimate','Status','Dispatch','']).map(h=>(
                     <th key={h} className="text-left px-4 py-3 text-[11px] font-semibold text-zinc-600 uppercase tracking-wide bg-zinc-800/50">{h}</th>
                   ))}
                 </tr>
@@ -111,6 +113,7 @@ export default function Materials() {
               <tbody>
                 {materials.map(m=>(
                   <tr key={m.id} className="border-b border-zinc-800 last:border-0 hover:bg-zinc-800/30 transition-colors">
+                    {isParentView && <td className="px-4 py-3"><span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700 whitespace-nowrap">{m._subProjectName||'—'}</span></td>}
                     <td className="px-4 py-3 font-medium text-white">{m.item_name}</td>
                     <td className="px-4 py-3 text-zinc-400">{m.quantity||'—'}</td>
                     <td className="px-4 py-3 text-zinc-400">{m.vendor||'—'}</td>
@@ -123,10 +126,10 @@ export default function Materials() {
                     </td>
                     <td className="px-4 py-3 text-zinc-500">{m.expected_dispatch||'—'}</td>
                     <td className="px-4 py-3">
-                      <div className="flex gap-1">
+                      {!isParentView && <div className="flex gap-1">
                         <Button size="sm" variant="ghost" onClick={()=>{setEditing(m);setShowModal(true)}}><i className="ti ti-edit text-zinc-500"/></Button>
                         <Button size="sm" variant="ghost" onClick={()=>handleDelete(m.id,m.item_name)}><i className="ti ti-trash text-zinc-600 hover:text-red-400"/></Button>
-                      </div>
+                      </div>}
                     </td>
                   </tr>
                 ))}

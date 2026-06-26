@@ -10,7 +10,7 @@ export function useProjects(userId) {
     if (!userId) return
     const { data, error } = await supabase
       .from('project_members')
-      .select('role, can_view_financials, can_manage_tasks, projects(id,name,location,color,status,created_at)')
+      .select('role, can_view_financials, can_manage_tasks, projects(id,name,location,color,status,created_at,parent_project_id)')
       .eq('user_id', userId)
     if (!error && data) {
       setProjects(data.filter(m=>m.projects).map(m=>({
@@ -369,4 +369,297 @@ export function useActivity(projectId) {
 
 export async function logActivity(projectId, userId, action, entityType, entityId, meta={}) {
   try { await supabase.from('activity_log').insert({project_id:projectId,user_id:userId,action,entity_type:entityType,entity_id:entityId,meta}) } catch {}
+}
+
+// ── Sub-projects ───────────────────────────────────────────────────
+export function useSubProjects(parentProjectId) {
+  const [subProjects, setSubProjects] = useState([])
+  const [loading, setLoading]         = useState(true)
+
+  const fetch = useCallback(async () => {
+    if (!parentProjectId) { setSubProjects([]); setLoading(false); return }
+    const { data } = await supabase
+      .from('projects')
+      .select('*')
+      .eq('parent_project_id', parentProjectId)
+      .order('created_at')
+    setSubProjects(data || [])
+    setLoading(false)
+  }, [parentProjectId])
+
+  useEffect(() => { fetch() }, [fetch])
+  return { subProjects, loading, refetch: fetch }
+}
+
+// Sub-projects + their task/progress info, for showing a rollup on the parent
+// project's dashboard.
+export function useSubProjectsSummary(parentProjectId) {
+  const [subProjects, setSubProjects] = useState([])
+  const [loading, setLoading]         = useState(true)
+  const fetchRef = useRef(null)
+
+  const fetch = useCallback(async () => {
+    if (!parentProjectId) { setSubProjects([]); setLoading(false); return }
+
+    const { data: subs, error } = await supabase
+      .from('projects')
+      .select('id,name,location,color,status,created_at')
+      .eq('parent_project_id', parentProjectId)
+      .order('created_at')
+
+    if (error || !subs?.length) {
+      setSubProjects([])
+      setLoading(false)
+      return
+    }
+
+    const subIds = subs.map(s => s.id)
+    const { data: tasks } = await supabase
+      .from('tasks')
+      .select('id,project_id,status,due_date,checklist_items(id,is_done)')
+      .in('project_id', subIds)
+
+    const rows = tasks || []
+    const now = new Date()
+
+    const summarized = subs.map(sp => {
+      const spTasks   = rows.filter(t => t.project_id === sp.id)
+      const total     = spTasks.length
+      const complete  = spTasks.filter(t => t.status === 'complete').length
+      const inprogress= spTasks.filter(t => t.status === 'inprogress').length
+      const blocked   = spTasks.filter(t => t.status === 'blocked').length
+      const todo      = spTasks.filter(t => t.status === 'todo').length
+      const overdue   = spTasks.filter(t => t.due_date && new Date(t.due_date) < now && t.status !== 'complete').length
+      const allChecks = spTasks.flatMap(t => t.checklist_items || [])
+      const subTotal  = allChecks.length
+      const subDone   = allChecks.filter(c => c.is_done).length
+      const pct       = total ? Math.round((complete / total) * 100) : 0
+
+      return {
+        ...sp,
+        taskTotal: total, complete, inprogress, blocked, todo, overdue,
+        subtaskTotal: subTotal, subtaskDone: subDone,
+        pct,
+      }
+    })
+
+    setSubProjects(summarized)
+    setLoading(false)
+  }, [parentProjectId])
+
+  useEffect(() => { fetchRef.current = fetch }, [fetch])
+  useEffect(() => { setLoading(true); fetch() }, [fetch])
+
+  useEffect(() => {
+    if (!parentProjectId) return
+    const ch = supabase.channel(`subprojects-summary-${parentProjectId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `parent_project_id=eq.${parentProjectId}` },
+        () => fetchRef.current?.())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' },
+        () => fetchRef.current?.())
+      .subscribe()
+    return () => supabase.removeChannel(ch)
+  }, [parentProjectId])
+
+  return { subProjects, loading, refetch: fetch }
+}
+
+export async function createSubProject({ name, location, color, parentProjectId }, userId) {
+  const { data, error } = await supabase.from('projects')
+    .insert({ name, location, color, status: 'active', created_by: userId, parent_project_id: parentProjectId })
+    .select().single()
+  if (error) throw error
+  // Auto-add creator as principal on sub-project too
+  await supabase.from('project_members').insert({
+    project_id: data.id, user_id: userId, role: 'principal',
+    can_view_financials: true, can_view_drawings: true,
+    can_upload_files: true, can_manage_tasks: true,
+  })
+  return data
+}
+
+export async function deleteSubProject(id) {
+  const { error } = await supabase.from('projects').delete().eq('id', id)
+  if (error) throw error
+}
+
+// ── Aggregate hooks (multi-project, for parent view) ──────────────
+
+/**
+ * Fetches files across multiple project IDs and tags each with
+ * _subProjectName for disambiguation when names clash.
+ */
+export function useFilesMulti(projectIds, subProjectMap) {
+  const [files, setFiles]     = useState([])
+  const [loading, setLoading] = useState(true)
+  const fetchRef = useRef(null)
+  const key = projectIds.join(',')
+
+  const fetch = useCallback(async () => {
+    if (!projectIds.length) { setFiles([]); setLoading(false); return }
+    const { data } = await supabase.from('files')
+      .select('*, uploader:profiles!files_uploaded_by_fkey(full_name,initials)')
+      .in('project_id', projectIds)
+      .order('uploaded_at', { ascending: false })
+    const rows = (data || []).map(f => ({
+      ...f,
+      _subProjectName: subProjectMap[f.project_id] || null,
+    }))
+    setFiles(rows)
+    setLoading(false)
+  }, [key])  // eslint-disable-line
+
+  useEffect(() => { fetchRef.current = fetch }, [fetch])
+  useEffect(() => { setLoading(true); fetch() }, [fetch])
+
+  useEffect(() => {
+    if (!projectIds.length) return
+    const ch = supabase.channel(`files-multi-${key}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'files' },
+        payload => {
+          const pid = payload.new?.project_id || payload.old?.project_id
+          if (!pid || projectIds.includes(pid)) fetchRef.current?.()
+        })
+      .subscribe()
+    return () => supabase.removeChannel(ch)
+  }, [key])  // eslint-disable-line
+
+  return { files, loading, refetch: fetch }
+}
+
+export function useDPRsMulti(projectIds, subProjectMap) {
+  const [dprs, setDprs]       = useState([])
+  const [loading, setLoading] = useState(true)
+  const fetchRef = useRef(null)
+  const key = projectIds.join(',')
+
+  const fetch = useCallback(async () => {
+    if (!projectIds.length) { setDprs([]); setLoading(false); return }
+    const { data } = await supabase.from('dprs')
+      .select('*, supervisor:profiles(full_name,initials,avatar_color), dpr_photos(id,public_url,caption)')
+      .in('project_id', projectIds)
+      .order('report_date', { ascending: false })
+    const rows = (data || []).map(d => ({
+      ...d,
+      _subProjectName: subProjectMap[d.project_id] || null,
+    }))
+    setDprs(rows)
+    setLoading(false)
+  }, [key])  // eslint-disable-line
+
+  useEffect(() => { fetchRef.current = fetch }, [fetch])
+  useEffect(() => { setLoading(true); fetch() }, [fetch])
+
+  useEffect(() => {
+    if (!projectIds.length) return
+    const ch = supabase.channel(`dprs-multi-${key}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'dprs' },
+        payload => {
+          const pid = payload.new?.project_id || payload.old?.project_id
+          if (!pid || projectIds.includes(pid)) fetchRef.current?.()
+        })
+      .subscribe()
+    return () => supabase.removeChannel(ch)
+  }, [key])  // eslint-disable-line
+
+  return { dprs, loading, refetch: fetch }
+}
+
+export function useMaterialsMulti(projectIds, subProjectMap) {
+  const [materials, setMaterials] = useState([])
+  const [loading, setLoading]     = useState(true)
+  const fetchRef = useRef(null)
+  const key = projectIds.join(',')
+
+  const fetch = useCallback(async () => {
+    if (!projectIds.length) { setMaterials([]); setLoading(false); return }
+    const { data } = await supabase.from('materials').select('*')
+      .in('project_id', projectIds)
+      .order('created_at')
+    const rows = (data || []).map(m => ({
+      ...m,
+      _subProjectName: subProjectMap[m.project_id] || null,
+    }))
+    setMaterials(rows)
+    setLoading(false)
+  }, [key])  // eslint-disable-line
+
+  useEffect(() => { fetchRef.current = fetch }, [fetch])
+  useEffect(() => { setLoading(true); fetch() }, [fetch])
+
+  useEffect(() => {
+    if (!projectIds.length) return
+    const ch = supabase.channel(`materials-multi-${key}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'materials' },
+        payload => {
+          const pid = payload.new?.project_id || payload.old?.project_id
+          if (!pid || projectIds.includes(pid)) fetchRef.current?.()
+        })
+      .subscribe()
+    return () => supabase.removeChannel(ch)
+  }, [key])  // eslint-disable-line
+
+  return { materials, loading, refetch: fetch }
+}
+
+/**
+ * Fetches team members across multiple projects, merging by user so the
+ * same person listed in two sub-projects appears once (with both roles noted).
+ */
+export function useTeamMulti(projectIds, subProjectMap) {
+  const [members, setMembers] = useState([])
+  const [loading, setLoading] = useState(true)
+  const fetchRef = useRef(null)
+  const key = projectIds.join(',')
+
+  const fetch = useCallback(async () => {
+    if (!projectIds.length) { setMembers([]); setLoading(false); return }
+    const { data } = await supabase.from('project_members')
+      .select('*, profile:profiles(id,full_name,initials,avatar_color,role,email)')
+      .in('project_id', projectIds)
+
+    // Deduplicate by user id; keep highest role, list which sub-projects they're in
+    const map = {}
+    for (const m of (data || [])) {
+      const uid = m.profile?.id
+      if (!uid) continue
+      if (!map[uid]) {
+        map[uid] = { ...m, _projects: [] }
+      }
+      const subName = subProjectMap[m.project_id] || null
+      if (subName) map[uid]._projects.push(subName)
+      // Promote to higher role if needed
+      const RANK = ['assistant','client','site_supervisor','junior_architect','senior_architect','principal']
+      if (RANK.indexOf(m.role) > RANK.indexOf(map[uid].role)) {
+        map[uid].role = m.role
+      }
+    }
+    setMembers(Object.values(map))
+    setLoading(false)
+  }, [key])  // eslint-disable-line
+
+  useEffect(() => { fetchRef.current = fetch }, [fetch])
+  useEffect(() => { setLoading(true); fetch() }, [fetch])
+
+  useEffect(() => {
+    if (!projectIds.length) return
+    const ch = supabase.channel(`team-multi-${key}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_members' },
+        () => fetchRef.current?.())
+      .subscribe()
+    return () => supabase.removeChannel(ch)
+  }, [key])  // eslint-disable-line
+
+  return { members, loading, refetch: fetch }
+}
+
+// ── Delete Account ─────────────────────────────────────────────────
+export async function deleteUserAccount(userId) {
+  // Delete profile (cascades to project_members, etc. via FK or we do it manually)
+  await supabase.from('project_members').delete().eq('user_id', userId)
+  await supabase.from('activity_log').delete().eq('user_id', userId)
+  const { error } = await supabase.from('profiles').delete().eq('id', userId)
+  if (error) throw error
+  // Sign out the user from Supabase auth (only works for own account)
+  await supabase.auth.signOut()
 }
