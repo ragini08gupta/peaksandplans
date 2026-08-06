@@ -1,11 +1,11 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useProject } from '../../context/ProjectContext'
 import { useTasks } from '../../context/TasksContext'
 import { useComments, useTeam, createTask, updateTask, deleteTask, toggleCheck, addChecklistItem, deleteChecklistItem, postComment, deleteComment } from '../../hooks/useSupabase'
 import { useAuth } from '../../context/AuthContext'
 import { Card, Avatar, PriorityBadge, ProgressBar, Modal, Input, Select, Textarea, Button, Spinner, Empty, showToast } from '../ui'
 import { supabase } from '../../lib/supabase'
-import TaskRelationsPanel from '../relations/TaskRelations'
+import TaskRelationsPanel, { createRelation, REL_TYPES } from '../relations/TaskRelations'
 
 const COLS = [
   {id:'todo',       label:'To Do',       color:'#555'},
@@ -14,13 +14,26 @@ const COLS = [
   {id:'complete',   label:'Complete',    color:'#2ecc71'},
 ]
 
+// Chronological order by start date. Tasks without a start date have no
+// place on a timeline, so they're kept — in their original order — at the
+// end of the column rather than arbitrarily mixed in at the front.
+function sortByStartDate(list) {
+  return [...list].sort((a, b) => {
+    const aHas = !!a.start_date, bHas = !!b.start_date
+    if (aHas && bHas) return new Date(a.start_date) - new Date(b.start_date)
+    if (aHas) return -1
+    if (bHas) return 1
+    return 0
+  })
+}
+
 function TaskCard({ task, onClick }) {
   const checks = task.checklist_items||[]
   const done   = checks.filter(c=>c.is_done).length
   const pct    = checks.length ? (done/checks.length)*100 : 0
   const locked = task.dependency && task.dependency.status !== 'complete'
   return (
-    <div onClick={()=>onClick(task)}
+    <div data-task-id={task.id} onClick={()=>onClick(task)}
       className="bg-zinc-900 border border-zinc-800 hover:border-gold-500/40 rounded-xl p-3 mb-2 cursor-pointer transition-all fade-up">
       {locked && (
         <div className="flex items-center gap-1.5 text-[10px] text-amber-400 mb-2 bg-amber-950/30 border border-amber-900/30 rounded-lg px-2 py-1">
@@ -132,10 +145,34 @@ function DetailPanel({ taskId, tasks, onClose, projectId, refetch }) {
   const [editingDates, setEditingDates] = useState(false)
   const [startDate, setStartDate] = useState(task?.start_date || '')
   const [endDate, setEndDate]     = useState(task?.due_date || '')
+  const [titleDraft, setTitleDraft]   = useState(task?.title || '')
+  const [costDraft, setCostDraft]     = useState(task?.cost_estimate || '')
+  const [vendorDraft, setVendorDraft] = useState(task?.vendor || '')
+
+  // The panel stays mounted while the user switches between tasks (no key
+  // change), so local drafts must be re-synced whenever the selected task
+  // changes — otherwise edits from the previous task would leak into view.
+  useEffect(() => {
+    setTitleDraft(task?.title || '')
+    setCostDraft(task?.cost_estimate || '')
+    setVendorDraft(task?.vendor || '')
+    setStartDate(task?.start_date || '')
+    setEndDate(task?.due_date || '')
+    setEditingDates(false)
+  }, [task?.id]) // eslint-disable-line
 
   if (!task) return null
   const checks = task.checklist_items||[]
   const done   = checks.filter(c=>c.is_done).length
+
+  // Generic single-field editor — used by every editable detail row
+  // (title, phase, priority, cost estimate, vendor, …) so the whole task,
+  // not just status/assignee, can be edited after creation.
+  async function handleFieldSave(field, value) {
+    if (value === (task[field] ?? '')) return
+    try { await updateTask(task.id, { [field]: value }, projectId, user.id); refetch() }
+    catch(e) { showToast(e.message,'error') }
+  }
 
   async function handleToggle(itemId, isDone) { await toggleCheck(itemId, isDone, user.id); refetch() }
   async function handleStatusChange(status) {
@@ -178,7 +215,14 @@ function DetailPanel({ taskId, tasks, onClose, projectId, refetch }) {
     <div className="fixed inset-0 sm:inset-auto sm:right-0 sm:top-0 sm:bottom-0 sm:w-[420px] bg-zinc-900 border-l border-zinc-800 z-40 flex flex-col slide-in">
       <div className="flex items-center gap-3 p-3 sm:p-4 border-b border-zinc-800">
         <i className="ti ti-subtask text-gold-500 text-base"/>
-        <p className="flex-1 text-sm font-medium text-white truncate">{task.title}</p>
+        <input value={titleDraft} onChange={e=>setTitleDraft(e.target.value)}
+          onKeyDown={e=>e.key==='Enter'&&e.currentTarget.blur()}
+          onBlur={()=>{
+            const v=titleDraft.trim()
+            if(!v){ setTitleDraft(task.title); return }
+            setTitleDraft(v); handleFieldSave('title', v)
+          }}
+          className="flex-1 min-w-0 bg-transparent text-sm font-medium text-white truncate outline-none border-b border-transparent focus:border-gold-500 py-0.5 transition-colors"/>
         <button onClick={handleDelete} className="text-zinc-600 hover:text-red-400 transition-colors mr-1"><i className="ti ti-trash text-sm"/></button>
         <button onClick={onClose} className="text-zinc-500 hover:text-white transition-colors"><i className="ti ti-x"/></button>
       </div>
@@ -187,17 +231,36 @@ function DetailPanel({ taskId, tasks, onClose, projectId, refetch }) {
         <div>
           <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-600 mb-3">Details</p>
           <div className="space-y-2 text-xs">
-            {[
-              {label:'Phase', value:task.phase||'—'},
-              {label:'Priority', value:<PriorityBadge priority={task.priority}/>},
-              {label:'Cost estimate', value:task.cost_estimate||'—'},
-              {label:'Vendor', value:task.vendor||'—'},
-            ].map(r=>(
-              <div key={r.label} className="flex justify-between items-center py-1.5 border-b border-zinc-800">
-                <span className="text-zinc-500">{r.label}</span>
-                <span className="font-medium text-white">{r.value}</span>
-              </div>
-            ))}
+            <div className="flex justify-between items-center py-1.5 border-b border-zinc-800">
+              <span className="text-zinc-500">Phase</span>
+              <select value={task.phase||''} onChange={e=>handleFieldSave('phase', e.target.value)}
+                className="bg-zinc-800 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-white font-sans outline-none focus:border-gold-500 cursor-pointer">
+                {['Structural','Design','Finishing','MEP','Envelope','Admin'].map(p=><option key={p} value={p}>{p}</option>)}
+              </select>
+            </div>
+            <div className="flex justify-between items-center py-1.5 border-b border-zinc-800">
+              <span className="text-zinc-500">Priority</span>
+              <select value={task.priority||''} onChange={e=>handleFieldSave('priority', e.target.value)}
+                className="bg-zinc-800 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-white font-sans outline-none focus:border-gold-500 cursor-pointer">
+                {['High','Medium','Low'].map(p=><option key={p} value={p}>{p}</option>)}
+              </select>
+            </div>
+            <div className="flex justify-between items-center py-1.5 border-b border-zinc-800 gap-2">
+              <span className="text-zinc-500 flex-shrink-0">Cost estimate</span>
+              <input value={costDraft} onChange={e=>setCostDraft(e.target.value)}
+                onKeyDown={e=>e.key==='Enter'&&e.currentTarget.blur()}
+                onBlur={()=>handleFieldSave('cost_estimate', costDraft)}
+                placeholder="e.g. ₹8.2L"
+                className="bg-zinc-800 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-white text-right outline-none focus:border-gold-500 w-28 placeholder:text-zinc-600"/>
+            </div>
+            <div className="flex justify-between items-center py-1.5 border-b border-zinc-800 gap-2">
+              <span className="text-zinc-500 flex-shrink-0">Vendor</span>
+              <input value={vendorDraft} onChange={e=>setVendorDraft(e.target.value)}
+                onKeyDown={e=>e.key==='Enter'&&e.currentTarget.blur()}
+                onBlur={()=>handleFieldSave('vendor', vendorDraft)}
+                placeholder="Vendor or In-house"
+                className="bg-zinc-800 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-white text-right outline-none focus:border-gold-500 w-28 placeholder:text-zinc-600"/>
+            </div>
 
             <div className="py-1.5 border-b border-zinc-800">
               <div className="flex justify-between items-center">
@@ -329,7 +392,10 @@ function NewTaskModal({ open, onClose, projectId, defaultStatus, tasks, refetch 
   const [form, setForm] = useState({
     title:'', phase:'Structural', priority:'Medium', status:defaultStatus||'todo',
     start_date:'', due_date:'', cost_estimate:'', vendor:'',
-    depends_on:'', assignee_id:'', checks:''
+    depends_on:'', assignee_id:'', checks:'',
+    // Relation-on-create: link the new task to an existing one without
+    // having to reopen it afterwards.
+    rel_task_id:'', rel_type:'FS', rel_direction:'after',
   })
   const set = (k,v) => setForm(f=>({...f,[k]:v}))
 
@@ -338,7 +404,7 @@ function NewTaskModal({ open, onClose, projectId, defaultStatus, tasks, refetch 
     setLoading(true)
     try {
       const checks = form.checks.split(',').map(s=>s.trim()).filter(Boolean)
-      await createTask({
+      const newTask = await createTask({
         project_id:projectId, title:form.title, phase:form.phase,
         priority:form.priority, status:form.status,
         start_date: form.start_date || null,
@@ -350,9 +416,20 @@ function NewTaskModal({ open, onClose, projectId, defaultStatus, tasks, refetch 
         gantt_end:   form.due_date   ? new Date(form.due_date).getMonth()   : 2,
         position:0,
       }, checks, user.id)
+
+      if (form.rel_task_id) {
+        // 'after'  → new task is the successor  (existing → new)
+        // 'before' → new task is the predecessor (new → existing)
+        const fromTaskId = form.rel_direction==='after' ? form.rel_task_id : newTask.id
+        const toTaskId   = form.rel_direction==='after' ? newTask.id : form.rel_task_id
+        try {
+          await createRelation({ projectId, fromTaskId, toTaskId, relationType:form.rel_type, userId:user.id })
+        } catch(e) { showToast(`Task created, but relation failed: ${e.message}`,'error') }
+      }
+
       showToast('✓ Task created','success')
       onClose(); refetch()
-      setForm({title:'',phase:'Structural',priority:'Medium',status:'todo',start_date:'',due_date:'',cost_estimate:'',vendor:'',depends_on:'',assignee_id:'',checks:''})
+      setForm({title:'',phase:'Structural',priority:'Medium',status:'todo',start_date:'',due_date:'',cost_estimate:'',vendor:'',depends_on:'',assignee_id:'',checks:'',rel_task_id:'',rel_type:'FS',rel_direction:'after'})
     } catch(e) { showToast(e.message,'error') }
     finally { setLoading(false) }
   }
@@ -402,6 +479,39 @@ function NewTaskModal({ open, onClose, projectId, defaultStatus, tasks, refetch 
           <option value="">None</option>
           {tasks.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}
         </Select>
+
+        {/* Relation-on-create: link this task to another without having to
+            reopen it afterwards — this is the actual FS/SS/FF/SF relation
+            shown as a connector line, distinct from the legacy "depends on"
+            status lock above. */}
+        <div className="bg-zinc-800/40 border border-zinc-700 rounded-xl p-3 space-y-2.5">
+          <p className="text-[10px] font-semibold text-zinc-400 uppercase tracking-wide">Link to another task (optional)</p>
+          <Select value={form.rel_task_id} onChange={e=>set('rel_task_id',e.target.value)}>
+            <option value="">No relation</option>
+            {tasks.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}
+          </Select>
+          {form.rel_task_id && (
+            <>
+              <div className="grid grid-cols-2 gap-1.5">
+                {REL_TYPES.map(r=>(
+                  <button key={r.id} type="button" onClick={()=>set('rel_type',r.id)}
+                    className="text-[10px] font-bold py-1.5 px-2 rounded-lg border transition-all text-left"
+                    style={form.rel_type===r.id
+                      ? { background: r.color+'22', borderColor: r.color, color: r.color }
+                      : { background: 'transparent', borderColor: '#3f3f46', color: '#71717a' }}>
+                    <span className="block">{r.short}</span>
+                    <span className="font-normal text-[9px] opacity-80">{r.label}</span>
+                  </button>
+                ))}
+              </div>
+              <Select label="This new task is the…" value={form.rel_direction} onChange={e=>set('rel_direction',e.target.value)}>
+                <option value="after">Successor (comes after the selected task)</option>
+                <option value="before">Predecessor (comes before the selected task)</option>
+              </Select>
+            </>
+          )}
+        </div>
+
         <Input label="Subtasks (comma separated)" placeholder="e.g. Shuttering, Steel reinforcement, Pour, Cure 28 days" value={form.checks} onChange={e=>set('checks',e.target.value)}/>
         <div className="flex justify-end gap-2 pt-1">
           <Button onClick={onClose}>Cancel</Button>
@@ -413,7 +523,7 @@ function NewTaskModal({ open, onClose, projectId, defaultStatus, tasks, refetch 
 }
 
 export default function Board({ showNewTask, onNewTaskClose }) {
-  const { currentProject, isParentView, allProjectIds, subProjects } = useProject()
+  const { currentProject, isParentView, subProjects } = useProject()
   const { tasks, loading, refetch } = useTasks()
   const [selectedTaskId, setSelectedTaskId] = useState(null)
   const [newTaskStatus, setNewTaskStatus]   = useState('todo')
@@ -443,7 +553,7 @@ export default function Board({ showNewTask, onNewTaskClose }) {
         )}
         <div className="flex gap-3 pb-4" style={{minWidth:'max-content', height:'calc(100vh - 105px)'}}>
           {COLS.map(col=>{
-            const colTasks = tasks.filter(t=>t.status===col.id)
+            const colTasks = sortByStartDate(tasks.filter(t=>t.status===col.id))
             return (
               <div key={col.id} className="w-56 sm:w-64 flex flex-col flex-shrink-0">
                 <div className="flex items-center gap-2 mb-3">
@@ -451,8 +561,10 @@ export default function Board({ showNewTask, onNewTaskClose }) {
                   <span className="text-xs font-semibold text-zinc-300">{col.label}</span>
                   <span className="ml-auto text-[10px] bg-zinc-800 text-zinc-500 border border-zinc-700 rounded-full px-2 py-0.5">{colTasks.length}</span>
                 </div>
-                <div className="flex-1 overflow-y-auto pr-0.5">
-                  {colTasks.map(task=><TaskCard key={task.id} task={task} onClick={t=>setSelectedTaskId(t.id)}/>)}
+                <div className="flex-1 overflow-y-auto pr-0.5" data-board-col-scroll>
+                  {colTasks.map(task=>
+                    <TaskCard key={task.id} task={task} onClick={t=>setSelectedTaskId(t.id)}/>
+                  )}
                 </div>
                 {!isParentView && (
                   <button onClick={()=>{setNewTaskStatus(col.id);setShowModal(true)}}

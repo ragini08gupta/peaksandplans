@@ -13,11 +13,21 @@ const PHASE_COLORS = {
   MEP:'#e74c3c', Envelope:'#2ecc71', Admin:'#6b7280',
 }
 const REL_COLORS = { FS:'#e74c3c', SS:'#3b82f6', FF:'#8b5cf6', SF:'#2ecc71' }
+const REL_LABELS = { FS:'Finish → Start', SS:'Start → Start', FF:'Finish → Finish', SF:'Start → Finish' }
+// Completed-task colour. The old dark-grey (#27272a @ 45% opacity) was
+// nearly invisible against the zinc-900 timeline background — swapped for
+// a clearly-visible green so "done" bars actually read as done at a glance.
+const DONE_COLOR  = '#16a34a'
+const DONE_BORDER = '#22c55e'
 
 // Zoom multipliers relative to "fit all" baseline (1x = fits container)
 // Each step roughly doubles the visible detail
 const ZOOM_STEPS = [1, 2, 4, 8, 16]
 const ZOOM_LABELS = ['Fit all', '2×', '4×', '8×', '16×']
+// Default zoom on first load — index 2 = 4×, a comfortably-sized bar view.
+// (Index 0 "Fit all" squashes everything into the container and is reserved
+// for the explicit "reset to fit" action, not the initial view.)
+const DEFAULT_ZOOM_IDX = 2
 
 // Available column intervals the user can manually pick
 const INTERVALS = [
@@ -28,9 +38,34 @@ const INTERVALS = [
   { id:'week_day',      label:'Week / Day'     },
 ]
 
+// Minimum readable pixel width for the top (coarse) and bottom (fine) header
+// cells of each interval. "Fit all" used to force every column into a single
+// container width, which crushed fine intervals (e.g. Week / Day across a
+// 2-year span) into sub-pixel columns whose labels visually overlapped.
+// These floors force the grid to grow (and scroll) instead of overlapping.
+const MIN_COL_PX = {
+  year_quarter:  { top: 64, bot: 42 },
+  year_month:    { top: 64, bot: 34 },
+  quarter_month: { top: 78, bot: 34 },
+  month_week:    { top: 78, bot: 32 },
+  week_day:      { top: 72, bot: 26 },
+}
+// Nominal day-length of a "typical" (non-edge) column for each interval's
+// top/bot row — used to translate a pixel floor into a required grid width.
+const NOMINAL_DAYS = {
+  year_quarter:  { top: 365, bot: 91 },
+  year_month:    { top: 365, bot: 30 },
+  quarter_month: { top: 91,  bot: 30 },
+  month_week:    { top: 30,  bot: 7  },
+  week_day:      { top: 7,   bot: 1  },
+}
+// Below this many px a header label is hidden entirely (border tick remains)
+// rather than rendering clipped/overlapping text.
+const LABEL_HIDE_PX = { top: 22, bot: 14 }
 
 
-const ROW_H   = 36
+
+const ROW_H   = 46
 const SUB_H   = 28
 const PHASE_H = 26
 const LABEL_W = 200
@@ -163,11 +198,17 @@ function EditDateModal({ open, onClose, title, startDate, endDate, onSave }) {
 }
 
 // ── Relation connectors ────────────────────────────────────────────
-function RelConnectors({ relations, rowMap, totalHeight }) {
+// NOTE: SVG <path d="..."> commands only accept plain numeric coordinates —
+// percentage units ("50%") are NOT valid inside path data (unlike on shape
+// attributes like x/y/width). Earlier this built the path string with "%"
+// suffixes, which made every path invalid and silently non-rendering.
+// Fixed by converting each bar's left/width percentage into an actual
+// pixel offset against the grid's pixel width before building the path.
+function RelConnectors({ relations, rowMap, totalHeight, gridWidth }) {
   if(!relations.length) return null
   return (
     <svg className="absolute inset-0 pointer-events-none z-10 overflow-visible"
-      style={{width:'100%',height:totalHeight}}>
+      style={{width:gridWidth,height:totalHeight}}>
       <defs>
         {Object.entries(REL_COLORS).map(([type,color])=>(
           <marker key={type} id={`arr-${type}`} markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
@@ -184,14 +225,16 @@ function RelConnectors({ relations, rowMap, totalHeight }) {
         else if(r.relation_type==='SS'){x1p=src.pos.left;x2p=dst.pos.left}
         else if(r.relation_type==='FF'){x1p=src.pos.left+src.pos.width;x2p=dst.pos.left+dst.pos.width}
         else{x1p=src.pos.left;x2p=dst.pos.left+dst.pos.width}
-        const mx=(x1p+x2p)/2
+        // percent → px
+        const x1=(x1p/100)*gridWidth, x2=(x2p/100)*gridWidth
+        const mx=(x1+x2)/2
         return (
           <g key={r.id}>
-            <path d={`M ${x1p}% ${src.y} C ${mx}% ${src.y}, ${mx}% ${dst.y}, ${x2p}% ${dst.y}`}
+            <path d={`M ${x1} ${src.y} C ${mx} ${src.y}, ${mx} ${dst.y}, ${x2} ${dst.y}`}
               stroke={color} strokeWidth="1.5" fill="none" strokeDasharray="5 3" opacity="0.75"
               markerEnd={`url(#arr-${r.relation_type})`}/>
             <text fontSize="8" fill={color} opacity="0.9" textAnchor="middle"
-              x={`${mx}%`} y={(src.y+dst.y)/2-5}>{r.relation_type}</text>
+              x={mx} y={(src.y+dst.y)/2-5}>{r.relation_type}</text>
           </g>
         )
       })}
@@ -266,11 +309,14 @@ function ZoomControls({ zoomIdx, onZoomIn, onZoomOut, onReset }) {
 // ── Main Timeline ──────────────────────────────────────────────────
 export default function Timeline() {
   const { currentProject, allProjectIds, isParentView, subProjects } = useProject()
+  // project_id → sub-project color, used to tag same-named tasks across
+  // sub-projects when viewing the combined parent timeline (see label col).
+  const subColorMap = Object.fromEntries(subProjects.map(s=>[s.id,s.color]))
   const { tasks, loading, refetch } = useTasks()
   const { user }                    = useAuth()
   const [relations, setRelations]   = useState([])
-  const [zoomIdx, setZoomIdx]       = useState(0)   // 0 = fit-all (default)
-  const [interval, setInterval]     = useState('year_month')
+  const [zoomIdx, setZoomIdx]       = useState(DEFAULT_ZOOM_IDX)
+  const [interval, setInterval]     = useState('year_quarter')
   const [showInterval, setShowInt]  = useState(false)
   const [filterPhase, setFilter]    = useState('All')
   const [collapsed, setCollapsed]   = useState({})
@@ -278,8 +324,13 @@ export default function Timeline() {
   const [containerW, setContainerW] = useState(900)  // measured width of gantt area
   const scrollRef   = useRef(null)
   const containerRef = useRef(null)
+  const autoScrolledRef = useRef(false) // ensures we jump to "today" only once, on first open
 
-  // Measure container width on mount + resize
+  // Measure container width on mount + resize.
+  // Re-runs when loading/currentProject change because the gantt container
+  // is hidden behind a spinner/empty-state until then — trying to attach
+  // the ResizeObserver only once at mount missed it, leaving containerW
+  // stuck at its placeholder guess forever.
   useEffect(() => {
     function measure() {
       if (containerRef.current) {
@@ -287,10 +338,11 @@ export default function Timeline() {
       }
     }
     measure()
+    if (!containerRef.current) return
     const ro = new ResizeObserver(measure)
-    if (containerRef.current) ro.observe(containerRef.current)
+    ro.observe(containerRef.current)
     return () => ro.disconnect()
-  }, [])
+  }, [loading, currentProject])
 
   const zoomIn  = () => setZoomIdx(i => Math.min(i + 1, ZOOM_STEPS.length - 1))
   const zoomOut = () => setZoomIdx(i => Math.max(i - 1, 0))
@@ -345,12 +397,50 @@ export default function Timeline() {
 
   const { top, bot, totalDays } = buildColumns(interval, rs, re)
 
-  // gridWidth: at zoom 0 it exactly fills the container; each step multiplies
+  // gridWidth: at zoom 0 it fills the container; each zoom step multiplies that.
+  // But it is never allowed to shrink columns below a readable minimum —
+  // otherwise header labels overlap/crowd each other on fine intervals
+  // (e.g. Week / Day) or wide date ranges. When the minimum floor is bigger
+  // than the zoomed width, the grid simply grows and becomes scrollable.
   const baseWidth = Math.max(containerW, 400)
-  const gridWidth = baseWidth * ZOOM_STEPS[zoomIdx]
+  const zoomedWidth = baseWidth * ZOOM_STEPS[zoomIdx]
+
+  const minPx = MIN_COL_PX[interval]
+  const nominal = NOMINAL_DAYS[interval]
+  // Use a representative (non-edge) column's day-count so the one-off
+  // partial first/last column doesn't distort the whole-grid estimate.
+  const typicalDays = cols => cols.length > 2 ? (cols[Math.floor(cols.length/2)].days || 1) : (cols[0]?.days || 1)
+  const minGridForTop = (minPx.top / (nominal.top || typicalDays(top))) * totalDays
+  const minGridForBot = (minPx.bot / (nominal.bot || typicalDays(bot))) * totalDays
+  const minGridWidth  = Math.max(minGridForTop, minGridForBot)
+
+  const gridWidth  = Math.max(zoomedWidth, minGridWidth)
+  const isExpanded = gridWidth > zoomedWidth + 1 // min-width floor kicked in
 
   const today    = new Date()
   const todayPct = diffDays(rs,today)>=0 ? (diffDays(rs,today)/totalDays)*100 : -1
+
+  // Open the timeline scrolled to the current month, with the red "today"
+  // line visible — instead of always starting at the left edge of the
+  // 2-year window. Runs once, as soon as the scroll container has a real
+  // (non-zero) layout width and the tasks have finished loading.
+  useEffect(() => {
+    if (autoScrolledRef.current) return
+    if (loading || !currentProject) return
+    if (!scrollRef.current || todayPct < 0) return
+    const el = scrollRef.current
+    const visibleW = el.clientWidth
+    if (!visibleW) return // not laid out yet — effect re-fires on next dep change
+    const monthStart   = new Date(now.getFullYear(), now.getMonth(), 1)
+    const monthStartPct = diffDays(rs, monthStart) / totalDays
+    const monthStartPx  = Math.max(0, monthStartPct) * gridWidth
+    // Anchor the current month a little in from the left edge (rather than
+    // dead-center) so there's context before it, while the today-line —
+    // which sits later within the month — stays comfortably in frame.
+    const target = Math.max(0, Math.min(gridWidth - visibleW, monthStartPx - visibleW * 0.15))
+    el.scrollLeft = target
+    autoScrolledRef.current = true
+  }, [loading, currentProject, containerW, gridWidth, todayPct, totalDays])
 
   // ── Filtered tasks + grouped ──────────────────────────────────
   const PHASES  = ['All','Structural','Design','Finishing','MEP','Envelope','Admin']
@@ -407,10 +497,14 @@ export default function Timeline() {
           </div>
           <p className="text-[10px] text-zinc-600 flex items-center gap-1">
             <span className="w-1.5 h-1.5 rounded-full bg-green-500 inline-block animate-pulse"/>
-            {zoomIdx === 0 ? `Full year view ${now.getFullYear()}–${now.getFullYear()+1} · scroll to see all months · zoom in for detail` : `${ZOOM_LABELS[zoomIdx]} zoom — scroll horizontally to navigate`}
+            {isExpanded
+              ? `${INTERVALS.find(i=>i.id===interval)?.label} view · widened for readability · scroll horizontally to navigate`
+              : (zoomIdx === 0
+                  ? `Full year view ${now.getFullYear()}–${now.getFullYear()+1} · scroll to see all months · zoom in for detail`
+                  : `${ZOOM_LABELS[zoomIdx]} zoom — scroll horizontally to navigate`)}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3">
           {/* Interval picker */}
           <div className="relative">
             <button onClick={()=>setShowInt(v=>!v)}
@@ -430,7 +524,9 @@ export default function Timeline() {
               </div>
             )}
           </div>
+          <div className="w-px h-5 bg-zinc-800 hidden sm:block"/>
           <ZoomControls zoomIdx={zoomIdx} onZoomIn={zoomIn} onZoomOut={zoomOut} onReset={zoomReset}/>
+          <div className="w-px h-5 bg-zinc-800 hidden sm:block"/>
           <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
             <div className="w-3 h-px bg-red-500"/>Today
           </div>
@@ -477,7 +573,17 @@ export default function Timeline() {
                             </button>
                           ) : <div className="w-4 flex-shrink-0"/>}
                           <div className="flex-1 min-w-0">
-                            <p className="text-[11px] font-medium text-zinc-200 truncate">{task.title}</p>
+                            <p className="text-[11px] font-medium text-zinc-200 flex items-start gap-1.5" title={task.title}>
+                              {isParentView && task._subProjectName && (
+                                <span className="w-1.5 h-1.5 rounded-full flex-shrink-0 mt-1" style={{background:subColorMap[task.project_id]||'#71717a'}}/>
+                              )}
+                              <span className="line-clamp-2 break-words leading-tight">
+                                {task.title}
+                                {isParentView && task._subProjectName && (
+                                  <span className="text-zinc-500 font-normal"> ({task._subProjectName})</span>
+                                )}
+                              </span>
+                            </p>
                             {subs.length>0 && (
                               <div className="flex items-center gap-1.5 mt-0.5">
                                 <div className="flex-1 bg-zinc-800 rounded-full h-1 max-w-[60px]">
@@ -516,27 +622,33 @@ export default function Timeline() {
             <div style={{width:gridWidth, minWidth:'100%'}}>
 
               {/* Sticky double header */}
-              <div className="sticky top-0 z-10 bg-zinc-900 border-b border-zinc-800" style={{height:52}}>
+              <div className="sticky top-0 z-20 bg-zinc-900 border-b border-zinc-800" style={{height:52}}>
                 <div className="flex bg-zinc-800/60 border-b border-zinc-800/50" style={{height:26}}>
-                  {top.map((col,i)=>(
-                    <div key={i} className="border-r border-zinc-700/30 last:border-0 text-center text-[10px] font-bold text-zinc-400 uppercase tracking-wider overflow-hidden flex items-center justify-center flex-shrink-0"
-                      style={{width:(col.days/totalDays)*gridWidth}}>
-                      {col.label}
-                    </div>
-                  ))}
+                  {top.map((col,i)=>{
+                    const w = (col.days/totalDays)*gridWidth
+                    return (
+                      <div key={i} className="border-r border-zinc-700/30 last:border-0 text-center text-[10px] font-bold text-zinc-400 uppercase tracking-wider overflow-hidden flex items-center justify-center flex-shrink-0 whitespace-nowrap"
+                        style={{width:w}}>
+                        {w >= LABEL_HIDE_PX.top && <span className="truncate px-0.5">{col.label}</span>}
+                      </div>
+                    )
+                  })}
                 </div>
                 <div className="flex" style={{height:26}}>
-                  {bot.map((col,i)=>(
-                    <div key={i} className="border-r border-zinc-800/30 last:border-0 text-center text-[9px] text-zinc-600 font-medium overflow-hidden flex items-center justify-center flex-shrink-0"
-                      style={{width:(col.days/totalDays)*gridWidth}}>
-                      {col.label}
-                    </div>
-                  ))}
+                  {bot.map((col,i)=>{
+                    const w = (col.days/totalDays)*gridWidth
+                    return (
+                      <div key={i} className="border-r border-zinc-800/30 last:border-0 text-center text-[9px] text-zinc-600 font-medium overflow-hidden flex items-center justify-center flex-shrink-0 whitespace-nowrap"
+                        style={{width:w}}>
+                        {w >= LABEL_HIDE_PX.bot && <span className="truncate px-0.5">{col.label}</span>}
+                      </div>
+                    )
+                  })}
                 </div>
               </div>
 
               {/* Task rows */}
-              <div className="relative" style={{height:totalHeight}}>
+              <div className="relative isolate" style={{height:totalHeight}}>
                 {todayPct>=0&&todayPct<=100 && (
                   <div className="absolute top-0 bottom-0 w-px bg-red-500/60 z-20 pointer-events-none"
                     style={{left:`${todayPct}%`}}>
@@ -544,7 +656,7 @@ export default function Timeline() {
                   </div>
                 )}
 
-                <RelConnectors relations={relations} rowMap={rowMap} totalHeight={totalHeight}/>
+                <RelConnectors relations={relations} rowMap={rowMap} totalHeight={totalHeight} gridWidth={gridWidth}/>
 
                 {(()=>{
                   const els=[]; let y=0
@@ -571,13 +683,16 @@ export default function Timeline() {
                           <GridCells bot={bot} totalDays={totalDays} gridWidth={gridWidth}/>
                           {pos ? (
                             <button onClick={()=>setEditTarget({type:'task',id:task.id,title:task.title,start:task.start_date,end:task.due_date})}
+                              title={`${task.title}${isParentView&&task._subProjectName?` — ${task._subProjectName}`:''}`}
                               className="absolute top-1/2 -translate-y-1/2 rounded-md overflow-hidden z-10 hover:brightness-110 transition-all cursor-pointer group flex items-center"
                               style={{left:`${pos.left}%`,width:`${pos.width}%`,height:22,
-                                background:done?'#27272a':color,opacity:done?.45:1,
-                                border:`1px solid ${done?'#3f3f46':color}`,minWidth:6}}>
+                                background:done?DONE_COLOR:color,opacity:1,
+                                border:`1px solid ${done?DONE_BORDER:color}`,minWidth:6}}>
                               {pct>0&&!done&&<div className="absolute inset-y-0 left-0 bg-black/25" style={{width:`${pct}%`}}/>}
-                              <span className="relative z-10 text-[9px] font-bold text-black/70 px-1 whitespace-nowrap overflow-hidden">{task.title}</span>
-                              <i className="ti ti-pencil text-[9px] text-black/40 absolute right-1 opacity-0 group-hover:opacity-100"/>
+                              <span className={`relative z-10 text-[9px] font-bold px-1 whitespace-nowrap overflow-hidden ${done?'text-white/90':'text-black/70'}`}>
+                                {task.title}{isParentView&&task._subProjectName?` (${task._subProjectName})`:''}
+                              </span>
+                              <i className={`ti ti-pencil text-[9px] absolute right-1 opacity-0 group-hover:opacity-100 ${done?'text-white/50':'text-black/40'}`}/>
                             </button>
                           ):(
                             <button onClick={()=>setEditTarget({type:'task',id:task.id,title:task.title,start:'',end:''})}
@@ -635,6 +750,16 @@ export default function Timeline() {
                 <div className="w-3 h-2 rounded-sm" style={{background:color}}/>{phase}
               </div>
             )
+          )}
+          {relations.length>0 && (
+            <div className="flex items-center gap-2.5 flex-wrap border-l border-zinc-800 pl-3">
+              {Object.entries(REL_COLORS).map(([type,color])=>(
+                <div key={type} className="flex items-center gap-1 text-[10px] text-zinc-500" title={REL_LABELS[type]}>
+                  <svg width="14" height="6"><line x1="0" y1="3" x2="14" y2="3" stroke={color} strokeWidth="1.5" strokeDasharray="3 2"/></svg>
+                  {type}
+                </div>
+              ))}
+            </div>
           )}
           <div className="text-[10px] text-zinc-600 ml-auto">Click bar to edit dates · Ctrl +/− to zoom · Ctrl 0 to fit</div>
         </div>

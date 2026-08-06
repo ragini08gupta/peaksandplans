@@ -3,7 +3,7 @@ import { useProject } from '../../context/ProjectContext'
 import { useTasks } from '../../context/TasksContext'
 import { useActivity, useMaterials, useSubProjectsSummary } from '../../hooks/useSupabase'
 import { useAuth } from '../../context/AuthContext'
-import { Card, Avatar, ProgressBar, Spinner, Empty } from '../ui'
+import { Card, Avatar, ProgressBar, Spinner, Empty, Modal, StatusBadge, PriorityBadge, MatStatusBadge } from '../ui'
 import { formatDistanceToNow } from 'date-fns'
 
 // ── Mini SVG Donut Chart ──────────────────────────────────────────
@@ -418,6 +418,60 @@ function SubProjectsCard({ subProjects, currentProject, setCurrentProject }) {
   )
 }
 
+// ── KPI Drilldown Modal ─────────────────────────────────────────────
+function KPITaskRow({ task }) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800 last:border-0">
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-medium text-white truncate">{task.title}</p>
+        <div className="flex items-center gap-1.5 mt-1">
+          <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500">{task.phase}</span>
+          <span className="text-[10px] text-zinc-600">{task.assignee?.full_name || 'Unassigned'}</span>
+          {task.due_date && <span className="text-[10px] text-zinc-600">· Due {task.due_date}</span>}
+        </div>
+      </div>
+      <div className="flex items-center gap-1.5 flex-shrink-0">
+        <PriorityBadge priority={task.priority}/>
+        <StatusBadge status={task.status}/>
+      </div>
+    </div>
+  )
+}
+
+function KPIMaterialRow({ m }) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-2.5 border-b border-zinc-800 last:border-0">
+      <div className="min-w-0 flex-1">
+        <p className="text-xs font-medium text-white truncate">{m.name}</p>
+        <div className="flex items-center gap-1.5 mt-1">
+          {m.category && <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500">{m.category}</span>}
+          {m.expected_date && <span className="text-[10px] text-zinc-600">Expected {m.expected_date}</span>}
+        </div>
+      </div>
+      <MatStatusBadge status={m.status}/>
+    </div>
+  )
+}
+
+function KPIDetailModal({ kpi, onClose }) {
+  if (!kpi) return null
+  const isMaterials = kpi.key === 'delayed'
+  return (
+    <Modal open={!!kpi} onClose={onClose} title={kpi.title} width="max-w-xl">
+      {kpi.items.length === 0 ? (
+        <p className="text-xs text-zinc-600 text-center py-6">{kpi.emptyText}</p>
+      ) : (
+        <div className="max-h-[60vh] overflow-y-auto pr-0.5">
+          {isMaterials
+            ? kpi.items.map(m => <KPIMaterialRow key={m.id} m={m}/>)
+            : kpi.items.map(t => <KPITaskRow key={t.id} task={t}/>)
+          }
+        </div>
+      )}
+    </Modal>
+  )
+}
+
 // ── Dashboard ─────────────────────────────────────────────────────
 export default function Dashboard() {
   const { currentProject, setCurrentProject } = useProject()
@@ -426,6 +480,7 @@ export default function Dashboard() {
   const { items: activity }       = useActivity(currentProject?.id)
   const { materials }             = useMaterials(currentProject?.id)
   const { subProjects }           = useSubProjectsSummary(currentProject?.id)
+  const [activeKPI, setActiveKPI] = useState(null)
 
   if (!currentProject) return (
     <div className="p-6">
@@ -500,12 +555,16 @@ export default function Dashboard() {
       {/* KPI Stats */}
       <div className="grid grid-cols-4 gap-4">
         {[
-          { label: 'Completion',     val: `${pct}%`,          sub: `${complete} of ${total} tasks`,   color: 'text-gold-400', showBar: true },
-          { label: 'In Progress',    val: inProg,              sub: `${blocked} blocked`,              color: 'text-white' },
-          { label: 'Overdue',        val: overdue.length,      sub: 'need immediate attention',        color: overdue.length ? 'text-red-400' : 'text-white' },
-          { label: 'Delayed items',  val: materials.filter(m => m.status === 'delayed').length, sub: 'materials at risk', color: materials.some(m => m.status === 'delayed') ? 'text-amber-400' : 'text-white' },
+          { key: 'completion', label: 'Completion',    val: `${pct}%`,          sub: `${complete} of ${total} tasks`,   color: 'text-gold-400', showBar: true,
+            title: 'Completed tasks', items: tasks.filter(t => t.status === 'complete'), emptyText: 'No completed tasks yet' },
+          { key: 'inprogress', label: 'In Progress',    val: inProg,             sub: `${blocked} blocked`,              color: 'text-white',
+            title: 'Tasks in progress', items: tasks.filter(t => t.status === 'inprogress'), emptyText: 'No tasks in progress' },
+          { key: 'overdue',    label: 'Overdue',        val: overdue.length,     sub: 'need immediate attention',        color: overdue.length ? 'text-red-400' : 'text-white',
+            title: 'Overdue tasks', items: overdue, emptyText: 'No overdue tasks' },
+          { key: 'delayed',    label: 'Delayed items',  val: materials.filter(m => m.status === 'delayed').length, sub: 'materials at risk', color: materials.some(m => m.status === 'delayed') ? 'text-amber-400' : 'text-white',
+            title: 'Delayed materials', items: materials.filter(m => m.status === 'delayed'), emptyText: 'No delayed materials' },
         ].map(s => (
-          <Card key={s.label} className="p-4">
+          <Card key={s.label} className="p-4" onClick={() => setActiveKPI(s)}>
             <p className="text-[10px] text-zinc-600 uppercase tracking-wide mb-2">{s.label}</p>
             <p className={`font-display text-3xl font-medium leading-none ${s.color}`}>{s.val}</p>
             <p className="text-[11px] text-zinc-600 mt-1.5">{s.sub}</p>
@@ -513,6 +572,8 @@ export default function Dashboard() {
           </Card>
         ))}
       </div>
+
+      <KPIDetailModal kpi={activeKPI} onClose={() => setActiveKPI(null)}/>
 
       {/* Row 2: Donut + Phase bars (now with %) + Priority */}
       <div className="grid grid-cols-3 gap-4">

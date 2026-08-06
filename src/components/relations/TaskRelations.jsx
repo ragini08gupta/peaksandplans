@@ -201,5 +201,5 @@ export function TaskRelationsPanel({ task, tasks, projectId, refetch }) {
   )
 }
 
-export { RelBadge }
+export { RelBadge, REL_TYPES }
 export default TaskRelationsPanel
